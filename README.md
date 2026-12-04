@@ -29,7 +29,7 @@ Magic Leap One. Those changes were worked out by examining the Windows client
 The headset also exposes a second USB interface (subclass `0x45`, "Guardian",
 served by `guardiand`). It speaks the same adb protocol but only accepts the
 Guardian services. mldb lists it as `SERIAL-guardian` and doesn't pick it for
-ordinary commands; the `guardian-*` commands use it. If a headset shows up only
+ordinary commands; the `guardian-*` and `provision` commands use it. If a headset shows up only
 as `SERIAL-guardian`, MLDB access is turned off on the device.
 
 Device-side Magic Leap commands are sent as the service string `"<name>v2:"`
@@ -92,8 +92,9 @@ ps [-j]  packages [-j]  uninstall PKG  getprop [NAME]  shutdown
 get-name  get-standby  battery  df  date  top  ifconfig  ping  ping-response
 access-status  lock  unlock  changepin
 controller  mlma  perf  notify  fsnotify  eula  audiocapture  audioplayer
-rtsp-token  reset-headpose  tls-cert-list  tls-cert-remove
-provision show current|pending
+rtsp-token  reset-headpose  tls-cert-list  tls-cert-add FILE  tls-cert-remove
+provision show current|pending  provision install FILE  provision set-key KEY
+crashdump list [-j]  crashdump get [all|EXE|PID] [OUTFILE]
 getcompat  compatver  get-daemon-compat  get-client-compat
 guardian-version ID  guardian-running ID  guardian-compatver
 install [-u] FILE.mpk
@@ -108,8 +109,7 @@ raw-service SERVICE [--shell-protocol]   # send any service string as-is
 ```
 
 **Not ported yet:** `launch -d/-p` (gdbserver), `capture -w`, `attach`,
-`bugreport`, `wifi`, `provision install/set-key`, `tls-cert-add`, `crashdump`,
-`guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
+`bugreport`, `wifi`, `guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
 out yet. Until they are, the client prints a message instead of guessing.
 
 ## Source layout

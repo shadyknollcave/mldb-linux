@@ -20,6 +20,7 @@
 #include "adb_utils.h"
 #include "commandline.h"
 #include "file_sync_service.h"
+#include "shell_service.h"
 #include "sysdeps.h"
 #include "transport.h"
 
@@ -691,9 +692,155 @@ int file_command(int argc, const char** argv) {
     return ok ? 0 : 1;
 }
 
+// Opens a shell-protocol service, sends data as its stdin followed by close-stdin, and dumps the
+// reply. Used by tls-cert-add and provision install, which take a file's contents this way.
+int run_service_with_stdin(const std::string& service, const std::string& data) {
+    std::string error;
+    int fd = adb_connect(service, &error);
+    if (fd < 0) {
+        fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    {
+        ShellProtocol protocol(fd);
+        size_t sent = 0;
+        bool ok = true;
+        while (ok && sent < data.size()) {
+            const size_t n = std::min(protocol.data_capacity(), data.size() - sent);
+            memcpy(protocol.data(), data.data() + sent, n);
+            ok = protocol.Write(ShellProtocol::kIdStdin, n);
+            sent += n;
+        }
+        if (!ok || !protocol.Write(ShellProtocol::kIdCloseStdin, 0)) {
+            fprintf(stderr, "error: failed to send data to the device\n");
+            adb_close(fd);
+            return 1;
+        }
+    }
+    int rc = read_and_dump(fd, true, &DEFAULT_STANDARD_STREAMS_CALLBACK);
+    adb_close(fd);
+    return rc;
+}
+
+bool read_input_file(const char* path, std::string* data) {
+    if (!android::base::ReadFileToString(path, data, true)) {
+        fprintf(stderr, "error: Failed to read content of '%s': %s\n", path, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+// mldb tls-cert-add FILE: "tls_cert_addv2:" with the certificate as stdin.
+int tls_cert_add_command(int argc, const char** argv) {
+    if (!require_compat(2051)) return 1;
+    if (argc != 2) {
+        fprintf(stderr, argc < 2 ? "error: Missing required arguments\n"
+                                 : "error: Unexpected argument '%s'\n", argv[argc - 1]);
+        return 1;
+    }
+    std::string cert;
+    if (!read_input_file(argv[1], &cert)) return 1;
+    return run_service_with_stdin("tls_cert_addv2:", cert);
+}
+
+// mldb provision install FILE | set-key KEY | show current|pending. Provisioning is handled by
+// guardiand, so these go to the device's Guardian interface.
+int provision_command(int argc, const char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "error: Missing arguments\n");
+        return 1;
+    }
+    const std::string op = argv[1];
+    if (op == "show") {
+        if (argc != 3 || (strcmp(argv[2], "current") != 0 && strcmp(argv[2], "pending") != 0)) {
+            fprintf(stderr, "error: usage: mldb provision show current|pending\n");
+            return 1;
+        }
+        if (!select_guardian_transport()) return 1;
+        return run_service(std::string("provision_show_") + argv[2] + "v2:", true);
+    }
+    if (op != "install" && op != "set-key") {
+        fprintf(stderr, "error: Unrecognized operation '%s'\n", argv[1]);
+        return 1;
+    }
+    if (argc < 3) {
+        fprintf(stderr, "error: Missing arguments\n");
+        return 1;
+    }
+    if (argc > 3) {
+        fprintf(stderr, "error: Unexpected argument: '%s'\n", argv[3]);
+        return 1;
+    }
+    if (op == "set-key") {
+        if (!select_guardian_transport()) return 1;
+        return run_service("provision_set_keyv2:" + escape_arg(argv[2]), true);
+    }
+    std::string profile;
+    if (!read_input_file(argv[2], &profile)) return 1;
+    if (profile.empty()) {
+        fprintf(stderr, "error: Empty provisioning file %s\n", argv[2]);
+        return 1;
+    }
+    if (!select_guardian_transport()) return 1;
+    return run_service_with_stdin("provision_installv2:", profile);
+}
+
+// mldb crashdump list [-j]               -> "bugreportzv2:-l[ -j]"
+// mldb crashdump get [all|EXE|PID] [OUT]  -> "bugreportzv2:-g ID" (default "latest")
+int crashdump_command(int argc, const char** argv) {
+    if (!require_compat(2007)) return 1;
+    if (argc < 2) {
+        fprintf(stderr, "error: crashdump command not specified\n");
+        return 1;
+    }
+    const std::string op = argv[1];
+    if (op == "list") {
+        bool json = false;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "-j") != 0) {
+                fprintf(stderr, "error: Unexpected argument '%s'\n", argv[i]);
+                return 1;
+            }
+            json = true;
+        }
+        return run_service(std::string("bugreportzv2:-l") + (json ? " -j" : ""), true);
+    }
+    if (op != "get") {
+        fprintf(stderr, "error: Operation not specified (list|get): '%s'\n", argv[1]);
+        return 1;
+    }
+    if (argc > 4) {
+        fprintf(stderr, "error: Unexpected argument '%s'\n", argv[4]);
+        return 1;
+    }
+    const std::string id = argc >= 3 ? argv[2] : "latest";
+    if (id.find_first_of(" \t\n\r") != std::string::npos) {
+        fprintf(stderr, "error: Argument '%s' contains invalid characters\n", id.c_str());
+        return 1;
+    }
+    const std::string service = "bugreportzv2:-g " + id;
+    if (argc < 4) return run_service(service, true);
+
+    std::string error;
+    int fd = adb_connect(service, &error);
+    if (fd < 0) {
+        fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    std::string output;
+    DefaultStandardStreamsCallback callback(&output, nullptr);
+    int rc = read_and_dump(fd, true, &callback);
+    adb_close(fd);
+    if (!android::base::WriteStringToFile(output, argv[3])) {
+        fprintf(stderr, "error: Failed to write to output file '%s'\n", argv[3]);
+        return 1;
+    }
+    return rc;
+}
+
 // Recognized by the Windows client but not yet reverse engineered for this port.
 const char* const kUnported[] = {
-    "attach", "bugreport", "wifi", "provision", "tls-cert-add", "crashdump",
+    "attach", "bugreport", "wifi",
     "rm", "cp", "mv", "mkdir", "setprop", "guardian-install", "guardian-uninstall", "guardian-start", "guardian-stop",
 };
 
@@ -724,9 +871,12 @@ bool mldb_dispatch(int argc, const char** argv, int* exit_code) {
         *exit_code = uninstall_command(argc, argv);
     } else if (cmd == "getprop") {
         *exit_code = getprop_command(argc, argv);
-    } else if (cmd == "provision" && argc == 3 && !strcmp(argv[1], "show") &&
-               (!strcmp(argv[2], "current") || !strcmp(argv[2], "pending"))) {
-        *exit_code = run_service(std::string("provision_show_") + argv[2] + "v2:", true);
+    } else if (cmd == "provision") {
+        *exit_code = provision_command(argc, argv);
+    } else if (cmd == "tls-cert-add") {
+        *exit_code = tls_cert_add_command(argc, argv);
+    } else if (cmd == "crashdump") {
+        *exit_code = crashdump_command(argc, argv);
     } else if (cmd == "shutdown") {
         *exit_code = run_service("reboot:shutdown", false);
     } else if (cmd == "log") {
@@ -793,8 +943,9 @@ const char* const kMldbHelp =
     " access-status | lock | unlock PIN | changepin OLD NEW\n"
     " controller ... | mlma ... | perf ... | notify ... | fsnotify ... | eula ...\n"
     " audiocapture ... | audioplayer ... | rtsp-token ... | reset-headpose\n"
-    " tls-cert-list | tls-cert-remove FINGERPRINT\n"
-    " provision show current|pending\n"
+    " tls-cert-list | tls-cert-add FILE | tls-cert-remove FINGERPRINT\n"
+    " provision show current|pending | provision install FILE | provision set-key KEY\n"
+    " crashdump list [-j] | crashdump get [all|EXE|PID] [OUTFILE]\n"
     "\n"
     "apps and files:\n"
     " install [-u] FILE.mpk\n"
@@ -815,6 +966,5 @@ const char* const kMldbHelp =
     " get-daemon-compat | get-client-compat | getcompat | compatver\n"
     " raw-service SERVICE [--shell-protocol]   open any device service and dump the reply\n"
     "\n"
-    "not ported yet: launch -d/-p, capture -w, attach, bugreport, wifi,\n"
-    " provision install/set-key, tls-cert-add, crashdump, rm/cp/mv/mkdir,\n"
+    "not ported yet: launch -d/-p, capture -w, attach, bugreport, wifi, rm/cp/mv/mkdir,\n"
     " guardian-install/uninstall/start/stop\n";
