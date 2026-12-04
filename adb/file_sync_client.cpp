@@ -196,6 +196,12 @@ struct TransferLedger {
     }
 };
 
+static std::string g_mldb_sync_area;
+
+void mldb_set_sync_area(const std::string& area) {
+    g_mldb_sync_area = area;
+}
+
 class SyncConnection {
   public:
     SyncConnection() : expect_done_(false) {
@@ -208,9 +214,16 @@ class SyncConnection {
             Error("failed to get feature set: %s", error.c_str());
         } else {
             have_stat_v2_ = CanUseFeature(features, kFeatureStat2);
-            fd = adb_connect("sync:", &error);
+            fd = adb_connect("sync:" + g_mldb_sync_area, &error);
             if (fd < 0) {
                 Error("connect failed: %s", error.c_str());
+            } else if (!g_mldb_sync_area.empty()) {
+                // Areas only answer the original STAT.
+                have_stat_v2_ = false;
+                if (!QueryArea()) {
+                    adb_close(fd);
+                    fd = -1;
+                }
             }
         }
     }
@@ -233,6 +246,28 @@ class SyncConnection {
     }
 
     bool IsValid() { return fd >= 0; }
+
+    // Magic Leap: QUER asks the device whether the selected area may be used.
+    bool QueryArea() {
+        SyncRequest req = {ID_QUER, 0};
+        syncmsg msg;
+        if (!WriteFdExactly(fd, &req, sizeof(req)) ||
+            !ReadFdExactly(fd, &msg.status, sizeof(msg.status))) {
+            Error("failed to query sync area '%s': %s", g_mldb_sync_area.c_str(),
+                  strerror(errno));
+            return false;
+        }
+        std::string message(msg.status.msglen, '\0');
+        if (msg.status.msglen > 0 && !ReadFdExactly(fd, &message[0], msg.status.msglen)) {
+            Error("failed to read sync area reply: %s", strerror(errno));
+            return false;
+        }
+        if (msg.status.id != ID_OKAY) {
+            Error("%s", message.c_str());
+            return false;
+        }
+        return true;
+    }
 
     bool ReceivedError(const char* from, const char* to) {
         adb_pollfd pfd = {.fd = fd, .events = POLLIN};
@@ -535,7 +570,7 @@ class SyncConnection {
     }
 
     void Error(const char* fmt, ...) __attribute__((__format__(ADB_FORMAT_ARCHETYPE, 2, 3))) {
-        std::string s = "adb: error: ";
+        std::string s = "mldb: error: ";
 
         va_list ap;
         va_start(ap, fmt);
@@ -546,7 +581,7 @@ class SyncConnection {
     }
 
     void Warning(const char* fmt, ...) __attribute__((__format__(ADB_FORMAT_ARCHETYPE, 2, 3))) {
-        std::string s = "adb: warning: ";
+        std::string s = "mldb: warning: ";
 
         va_list ap;
         va_start(ap, fmt);
@@ -789,6 +824,18 @@ static bool sync_recv(SyncConnection& sc, const char* rpath, const char* lpath,
     sc.RecordFilesTransferred(1);
     adb_close(lfd);
     return true;
+}
+
+bool mldb_sync_upload(const char* lpath, const char* rpath) {
+    SyncConnection sc;
+    if (!sc.IsValid()) return false;
+
+    struct stat st;
+    if (stat(lpath, &st) == -1) {
+        sc.Error("cannot stat '%s': %s", lpath, strerror(errno));
+        return false;
+    }
+    return sync_send(sc, lpath, rpath, st.st_mtime, st.st_mode, false);
 }
 
 bool do_sync_ls(const char* path) {

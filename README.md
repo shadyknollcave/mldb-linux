@@ -11,7 +11,10 @@ Magic Leap One. Those changes were worked out by examining the Windows client
 > **Status:** experimental. Verified over USB on a Magic Leap One Creator
 > Edition (Lumin OS build A4C.210706.01, daemon compat 2061): `devices`,
 > `battery`, `getprop`, `ps`, `packages`, `get-name`, `df`, `date`,
-> `access-status`, `ifconfig` and the Guardian commands work. Reports welcome.
+> `access-status`, `ifconfig`, `log`, `launch`, `terminate`, `push`/`pull`/`ls -D`
+> and the Guardian commands work. `install` uploads and runs the installer
+> (packages still need a valid signature), and `capture` needs the headset
+> awake. Reports welcome.
 
 ## What's different from stock adb
 
@@ -34,6 +37,17 @@ followed by the escaped arguments, and the device answers with shell-protocol
 framing. The client reads the device's compatibility level from its
 `daemon_compat_verstion_N` feature and uses the same minimum levels as the
 Windows client.
+
+### File transfer
+
+Magic Leap scopes each file-transfer (`sync:`) session to an area: `sync:<package>`
+for an app's files (debuggable apps only) or `sync:<uuid>` for a fixed area.
+The client confirms the area with a `QUER` request, after which the standard
+adb `STAT`/`LIST`/`SEND`/`RECV` messages are used. `-D` is the documents area
+(`35f405ce-…`, holding `C1/photos`, `C1/videos`, …). `install` uploads to the
+package area (`af8816ed-…`, which refuses `STAT`) and then runs
+`installv2:-c [-u ]/data/downloads/<name>`. `capture` adds `-s` so the device
+streams the file back after a line of 33 `#` characters.
 
 ## Build
 
@@ -81,13 +95,20 @@ rtsp-token  reset-headpose  tls-cert-list  tls-cert-remove
 provision show current|pending
 getcompat  compatver  get-daemon-compat  get-client-compat
 guardian-version ID  guardian-running ID  guardian-compatver
+install [-u] FILE.mpk
+launch [-f] [-i VALUE] [-w] [-x] [-v NAME=VALUE]... [--auto-net-privs] PKG [COMP]
+terminate [-f] PKG [COMP]
+log [-c] [-d] [-v FORMAT] [-t N] [-T N] [TAG[:PRIORITY]...]
+capture image|video [options] DEST
+push <-p PKG | -D> LOCAL... REMOTE
+pull <-p PKG | -D> [-a] REMOTE [LOCAL]
+ls <-p PKG | -D> PATH
 raw-service SERVICE [--shell-protocol]   # send any service string as-is
 ```
 
-**Not ported yet:** `install`, `launch`, `terminate`, `log`, `capture`,
-`attach`, `bugreport`, `wifi`, `provision install/set-key`, `tls-cert-add`,
-`crashdump`, `guardian-install/uninstall/start/stop`, and the Magic Leap `push`/`pull`/`ls`/`rm`/`cp`/`mv`/`mkdir`
-variants. These commands use argument or data formats that haven't been worked
+**Not ported yet:** `launch -d/-p` (gdbserver), `capture -w`, `attach`,
+`bugreport`, `wifi`, `provision install/set-key`, `tls-cert-add`, `crashdump`,
+`guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
 out yet. Until they are, the client prints a message instead of guessing.
 
 ## Source layout

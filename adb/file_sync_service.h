@@ -34,6 +34,7 @@
 #define ID_OKAY MKID('O','K','A','Y')
 #define ID_FAIL MKID('F','A','I','L')
 #define ID_QUIT MKID('Q','U','I','T')
+#define ID_QUER MKID('Q','U','E','R')  // Magic Leap: confirm access to the selected sync area
 
 struct SyncRequest {
     uint32_t id;  // ID_STAT, et cetera.
@@ -86,6 +87,13 @@ bool do_sync_pull(const std::vector<const char*>& srcs, const char* dst,
                   bool copy_attrs, const char* name=nullptr);
 
 bool do_sync_sync(const std::string& lpath, const std::string& rpath, bool list_only);
+
+// Magic Leap scopes every sync session to an area: a package name or a fixed area UUID, sent as
+// "sync:<area>" and confirmed with a QUER request. An empty area means plain "sync:".
+void mldb_set_sync_area(const std::string& area);
+// Uploads one file to rpath without stat'ing the destination first (upload-only areas
+// such as the package-install area refuse STAT).
+bool mldb_sync_upload(const char* lpath, const char* rpath);
 
 #define SYNC_DATA_MAX (64*1024)
 

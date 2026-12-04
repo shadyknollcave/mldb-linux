@@ -3,9 +3,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <string>
+#include <vector>
 
+#include <android-base/file.h>
 #include <android-base/parseint.h>
 #include <android-base/strings.h>
 
@@ -13,6 +17,7 @@
 #include "adb_io.h"
 #include "adb_utils.h"
 #include "commandline.h"
+#include "file_sync_service.h"
 #include "sysdeps.h"
 #include "transport.h"
 
@@ -220,11 +225,424 @@ int raw_service_command(int argc, const char** argv) {
     return run_service(argv[1], argc == 3);
 }
 
+// Sync areas: Magic Leap scopes file transfer to a package or to one of these fixed areas.
+constexpr const char* kDocumentsArea = "35f405ce-8e56-473a-ad51-be0ba75cfc68";
+constexpr const char* kInstallArea = "af8816ed-7b4d-4aeb-b87c-79d85f91214e";
+
+std::string join_raw(const std::vector<std::string>& args, bool* has_space) {
+    std::string out;
+    *has_space = false;
+    for (const std::string& a : args) {
+        if (!out.empty()) out += ' ';
+        out += a;
+        if (a.find(' ') != std::string::npos) *has_space = true;
+    }
+    return out;
+}
+
+std::string join_escaped(const std::vector<std::string>& args) {
+    std::string out;
+    for (const std::string& a : args) {
+        if (!out.empty()) out += ' ';
+        out += escape_arg(a);
+    }
+    return out;
+}
+
+// mldb log [-c] [-d] [-v FORMAT] [-t N] [-T N] [FILTERSPEC...]
+// Options pass through to the device raw. MLDB_LOG_FORMAT (comma separated) adds -v options
+// first and MLDB_LOG_TAGS / ANDROID_LOG_TAGS is appended, as in the Windows client.
+int log_command(int argc, const char** argv) {
+    if (!require_compat(2003)) return 1;
+    std::vector<std::string> args;
+    const char* formats = getenv("MLDB_LOG_FORMAT");
+    if (!formats || !*formats) formats = getenv("MLDB_LOGCAT_FORMAT");
+    if (formats && *formats) {
+        for (const std::string& f : android::base::Split(formats, ",")) {
+            args.push_back("-v");
+            args.push_back(f);
+        }
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (strchr(argv[i], ' ')) {
+            fprintf(stderr, "error: Space not allowed in argument '%s'\n", argv[i]);
+            return 1;
+        }
+        args.push_back(argv[i]);
+    }
+    const char* tags = getenv("MLDB_LOG_TAGS");
+    if (!tags) tags = getenv("ANDROID_LOG_TAGS");
+    if (tags) args.push_back(tags);
+    bool has_space;
+    return run_service("logv2:" + join_raw(args, &has_space), true);
+}
+
+// mldb terminate [-f] PKG [COMP]  ->  "terminatev2:[-f ]PKG[ COMP]"
+int terminate_command(int argc, const char** argv) {
+    if (!require_compat(1003)) return 1;
+    std::string force, pkg, comp;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i][0] == '-') {
+            if (strcmp(argv[i], "-f") != 0) {
+                fprintf(stderr, "error: Unrecognized option '%s'\n", argv[i]);
+                return 1;
+            }
+            force = "-f ";
+        } else if (pkg.empty()) {
+            pkg = argv[i];
+        } else if (comp.empty()) {
+            comp = argv[i];
+        } else {
+            fprintf(stderr, "error: Unexpected argument '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    if (pkg.empty()) {
+        fprintf(stderr, "error: Package name not specified\n");
+        return 1;
+    }
+    return run_service("terminatev2:" + force + pkg + (comp.empty() ? "" : " " + comp), true);
+}
+
+// mldb launch [-f] [-i VALUE] [-w] [-x] [-v NAME=VALUE]... [--auto-net-privs] PKG [COMP]
+// Options pass through to the device. The debugger options (-d, -p PORT) are not ported.
+int launch_command(int argc, const char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "error: Package name not specified\n");
+        return 1;
+    }
+    const unsigned compat = daemon_compat();
+    std::vector<std::string> args;
+    std::string pkg, comp;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a[0] != '-') {
+            if (pkg.empty()) {
+                pkg = a;
+            } else if (comp.empty()) {
+                comp = a;
+            } else {
+                fprintf(stderr, "error: Unexpected argument '%s'\n", argv[i]);
+                return 1;
+            }
+            continue;
+        }
+        if (a == "-d" || a == "-p") {
+            fprintf(stderr, "error: launch %s (debugging with gdbserver) is not ported to Linux yet\n",
+                    argv[i]);
+            return 1;
+        }
+        unsigned min = 0;
+        bool takes_value = false;
+        if (a == "-f") {
+        } else if (a == "-i") {
+            min = 2025, takes_value = true;
+        } else if (a == "-w") {
+            min = 2004;
+        } else if (a == "-x") {
+            min = 2033;
+        } else if (a == "-v") {
+            min = 2006, takes_value = true;
+        } else if (a == "--auto-net-privs") {
+            min = 2045;
+        } else {
+            fprintf(stderr, "error: Unrecognized option '%s'\n", argv[i]);
+            return 1;
+        }
+        if (!require_compat(min)) return 1;
+        args.push_back(a);
+        if (takes_value) {
+            if (++i >= argc) {
+                fprintf(stderr, a == "-i" ? "error: Missing argument for -i option\n"
+                                          : "error: Missing environment variable for -v option\n");
+                return 1;
+            }
+            args.push_back(argv[i]);
+        }
+    }
+    if (pkg.empty()) {
+        fprintf(stderr, "error: Package name not specified\n");
+        return 1;
+    }
+    args.push_back(pkg);
+    if (!comp.empty()) args.push_back(comp);
+
+    const bool v2 = compat > 1000;
+    std::string joined;
+    if (compat > 2024) {
+        joined = join_escaped(args);
+    } else {
+        bool has_space;
+        joined = join_raw(args, &has_space);
+        if (has_space) {
+            fprintf(stderr, "error: Space not supported in argument\n");
+            return 1;
+        }
+    }
+    return run_service((v2 ? "launchv2:" : "launch:") + joined, v2);
+}
+
+// Receives a capture: both streams are discarded until a line of 33 '#', after which stdout is
+// the captured file and stderr is shown to the user.
+class CaptureCallback : public StandardStreamsCallbackInterface {
+  public:
+    explicit CaptureCallback(FILE* out) : out_(out) {}
+
+    void OnStdout(const char* buffer, int length) override {
+        Feed(&stdout_matched_, buffer, length, [this](const char* b, int n) {
+            fwrite(b, 1, n, out_);
+            received_ += n;
+        });
+    }
+    void OnStderr(const char* buffer, int length) override {
+        Feed(&stderr_matched_, buffer, length, [](const char* b, int n) {
+            fwrite(b, 1, n, stderr);
+        });
+    }
+    int Done(int status) override { return status; }
+    size_t received() const { return received_; }
+
+  private:
+    static constexpr const char kMarker[] = "#################################\n";
+    static constexpr size_t kMarkerLen = sizeof(kMarker) - 1;
+
+    template <typename Sink>
+    static void Feed(size_t* matched, const char* buffer, int length, Sink sink) {
+        int i = 0;
+        while (i < length && *matched < kMarkerLen) {
+            *matched = (buffer[i] == kMarker[*matched]) ? *matched + 1
+                       : (buffer[i] == kMarker[0])     ? 1
+                                                        : 0;
+            ++i;
+        }
+        if (i < length) sink(buffer + i, length - i);
+    }
+
+    FILE* out_;
+    size_t stdout_matched_ = 0;
+    size_t stderr_matched_ = 0;
+    size_t received_ = 0;
+};
+
+constexpr const char CaptureCallback::kMarker[];
+
+// mldb capture image [-r] [-q 1080p|720p] [-b alpha|additive|hybrid] DEST.jpg
+// mldb capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC) DEST.mp4
+int capture_command(int argc, const char** argv) {
+    if (!require_compat(2036)) return 1;
+    if (argc < 2) {
+        fprintf(stderr, "error: Missing required arguments\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "image") != 0 && strcmp(argv[1], "video") != 0) {
+        fprintf(stderr, "error: Unexpected type to capture %s, expected image or video\n", argv[1]);
+        return 1;
+    }
+    std::vector<std::string> args = {argv[1]};
+    std::string dest;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a.empty()) {
+            fprintf(stderr, "error: Unexpected empty argument\n");
+            return 1;
+        }
+        if (a[0] != '-') {
+            if (!dest.empty()) {
+                fprintf(stderr, "error: Unexpected argument '%s'\n", argv[i]);
+                return 1;
+            }
+            dest = a;
+        } else if (a == "-r" || a == "-d") {
+            args.push_back(a);
+        } else if (a == "-f" || a == "-t" || a == "-q" || a == "-b" || a == "-a") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: Missing argument of option %s\n", argv[i]);
+                return 1;
+            }
+            args.push_back(a);
+            args.push_back(argv[++i]);
+        } else if (a == "-w") {
+            fprintf(stderr, "error: capture -w is not ported to Linux yet; use -t SECONDS or -f FRAMES\n");
+            return 1;
+        } else {
+            fprintf(stderr, "error: Unrecognized option '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    if (dest.empty()) {
+        fprintf(stderr, "error: Missing destination\n");
+        return 1;
+    }
+    args.push_back("-s");  // stream the result back over this connection
+
+    std::string error;
+    int fd = adb_connect("capturev2:" + join_escaped(args), &error);
+    if (fd < 0) {
+        fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
+    }
+    FILE* out = fopen(dest.c_str(), "wb");
+    if (!out) {
+        fprintf(stderr, "error: Failed to open output file '%s': %s\n", dest.c_str(),
+                strerror(errno));
+        adb_close(fd);
+        return 1;
+    }
+    CaptureCallback callback(out);
+    int rc = read_and_dump(fd, true, &callback);
+    adb_close(fd);
+    if (fclose(out) != 0) {
+        fprintf(stderr, "error: Failed to close output file '%s'\n", dest.c_str());
+        rc = 1;
+    }
+    if (rc != 0) {
+        // On failure the device sends its error message where the file would be.
+        std::string message;
+        if (callback.received() < 4096 && android::base::ReadFileToString(dest, &message)) {
+            fputs(message.c_str(), stderr);
+        }
+        adb_unlink(dest.c_str());
+        return rc;
+    }
+    if (callback.received() == 0) {
+        fprintf(stderr, "error: Failed to receive output file.\n");
+        adb_unlink(dest.c_str());
+        return 1;
+    }
+    printf("%s: %zu bytes\n", dest.c_str(), callback.received());
+    return 0;
+}
+
+// mldb install [-u] FILE.mpk: upload to the install area, then "installv2:-c [-u ]PATH".
+int install_command(int argc, const char** argv) {
+    bool update = false;
+    const char* mpk = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "-u")) {
+            update = true;
+        } else if (mpk) {
+            fprintf(stderr, "error: Unrecognized argument '%s'\n", argv[i]);
+            return 1;
+        } else {
+            mpk = argv[i];
+        }
+    }
+    if (!mpk) {
+        fprintf(stderr, "error: Package mpk file not specified\n");
+        return 1;
+    }
+    struct stat st;
+    if (stat(mpk, &st) != 0) {
+        fprintf(stderr, "error: File not found: '%s'\n", mpk);
+        return 1;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "error: Package cannot be a directory: '%s'\n", mpk);
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "error: File is not a regular file or symbolic link: '%s'\n", mpk);
+        return 1;
+    }
+    if (!require_compat(2015)) return 1;
+    const bool downloads = daemon_compat() > 2034;
+
+    std::string name = android::base::Basename(mpk);
+    for (char& c : name) {
+        if (c == ' ') c = '_';
+    }
+    const std::string device_path = (downloads ? "/data/downloads/" : "/data/local/tmp/") + name;
+
+    mldb_set_sync_area(kInstallArea);
+    const bool uploaded = mldb_sync_upload(mpk, (downloads ? name : device_path).c_str());
+    mldb_set_sync_area("");
+    if (!uploaded) {
+        fprintf(stderr, "error: Failed to upload package file: '%s'\n", mpk);
+        return 1;
+    }
+    return run_service(std::string("installv2:-c ") + (update ? "-u " : "") + device_path, true);
+}
+
+// Parses the "<-p PACKAGE | -D>" selector shared by push, pull and ls, removing it from args.
+bool take_sync_area(std::vector<const char*>* args, std::string* area) {
+    for (size_t i = 0; i < args->size(); ++i) {
+        if (!strcmp((*args)[i], "-D")) {
+            *area = kDocumentsArea;
+            args->erase(args->begin() + i);
+            return true;
+        }
+        if (!strcmp((*args)[i], "-p") && i + 1 < args->size()) {
+            *area = (*args)[i + 1];
+            args->erase(args->begin() + i, args->begin() + i + 2);
+            return true;
+        }
+    }
+    fprintf(stderr, "error: Specify -p <package> or -D (documents directory)\n");
+    return false;
+}
+
+// mldb push <-p PKG | -D> [-v] LOCAL... REMOTE
+// mldb pull <-p PKG | -D> [-v] [-a] REMOTE [LOCAL]
+// mldb ls   <-p PKG | -D> [-l] PATH
+int file_command(int argc, const char** argv) {
+    const std::string cmd = argv[0];
+    std::vector<const char*> args(argv + 1, argv + argc);
+    std::string area;
+    if (!take_sync_area(&args, &area)) return 1;
+
+    bool copy_attrs = false;
+    std::vector<const char*> paths;
+    for (const char* a : args) {
+        if (!strcmp(a, "-v") && cmd != "ls") {
+            // The transfer progress already names each file.
+        } else if (!strcmp(a, "-a") && cmd == "pull") {
+            copy_attrs = true;
+        } else if (!strcmp(a, "-l") && cmd == "ls") {
+            // Listings are always in long format here.
+        } else if (a[0] == '-' && a[1] != '\0') {
+            fprintf(stderr, "error: Unrecognized option '%s'\n", a);
+            return 1;
+        } else {
+            paths.push_back(a);
+        }
+    }
+
+    mldb_set_sync_area(area);
+    bool ok = false;
+    if (cmd == "push") {
+        if (paths.size() < 2) {
+            fprintf(stderr, "error: push requires a local and a remote path\n");
+            return 1;
+        }
+        const char* dst = paths.back();
+        paths.pop_back();
+        ok = do_sync_push(paths, dst, false);
+    } else if (cmd == "pull") {
+        if (paths.empty()) {
+            fprintf(stderr, "error: Remote file path not specified\n");
+            return 1;
+        }
+        if (paths.size() > 2) {
+            fprintf(stderr, "error: Unexpected argument '%s'\n", paths[2]);
+            return 1;
+        }
+        const char* dst = paths.size() == 2 ? paths[1] : ".";
+        ok = do_sync_pull({paths[0]}, dst, copy_attrs);
+    } else {
+        if (paths.size() != 1) {
+            fprintf(stderr, "error: ls requires one device path\n");
+            return 1;
+        }
+        ok = do_sync_ls(paths[0]);
+    }
+    mldb_set_sync_area("");
+    return ok ? 0 : 1;
+}
+
 // Recognized by the Windows client but not yet reverse engineered for this port.
 const char* const kUnported[] = {
-    "install", "launch", "terminate", "log", "capture", "attach", "bugreport", "wifi",
-    "provision", "tls-cert-add", "crashdump", "push", "pull", "ls", "rm", "cp", "mv", "mkdir",
-    "setprop", "guardian-install", "guardian-uninstall", "guardian-start", "guardian-stop",
+    "attach", "bugreport", "wifi", "provision", "tls-cert-add", "crashdump",
+    "rm", "cp", "mv", "mkdir", "setprop", "guardian-install", "guardian-uninstall", "guardian-start", "guardian-stop",
 };
 
 }  // namespace
@@ -259,6 +677,18 @@ bool mldb_dispatch(int argc, const char** argv, int* exit_code) {
         *exit_code = run_service(std::string("provision_show_") + argv[2] + "v2:", true);
     } else if (cmd == "shutdown") {
         *exit_code = run_service("reboot:shutdown", false);
+    } else if (cmd == "log") {
+        *exit_code = log_command(argc, argv);
+    } else if (cmd == "launch") {
+        *exit_code = launch_command(argc, argv);
+    } else if (cmd == "terminate") {
+        *exit_code = terminate_command(argc, argv);
+    } else if (cmd == "capture") {
+        *exit_code = capture_command(argc, argv);
+    } else if (cmd == "install") {
+        *exit_code = install_command(argc, argv);
+    } else if (cmd == "push" || cmd == "pull" || cmd == "ls") {
+        *exit_code = file_command(argc, argv);
     } else if (cmd == "guardian-version" || cmd == "guardian-running") {
         *exit_code = guardian_command(argc, argv);
     } else if (cmd == "guardian-compatver") {
@@ -314,6 +744,18 @@ const char* const kMldbHelp =
     " tls-cert-list | tls-cert-remove FINGERPRINT\n"
     " provision show current|pending\n"
     "\n"
+    "apps and files:\n"
+    " install [-u] FILE.mpk\n"
+    " launch [-f] [-i VALUE] [-w] [-x] [-v NAME=VALUE]... [--auto-net-privs] PKG [COMP]\n"
+    " terminate [-f] PKG [COMP]\n"
+    " log [-c] [-d] [-v FORMAT] [-t N] [-T N] [TAG[:PRIORITY]...]\n"
+    "                          (env MLDB_LOG_FORMAT, MLDB_LOG_TAGS)\n"
+    " capture image [-r] [-q 1080p|720p] [-b alpha|additive|hybrid] DEST.jpg\n"
+    " capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC) DEST.mp4\n"
+    " push <-p PKG | -D> LOCAL... REMOTE      (-D: documents directory; -p: debuggable apps)\n"
+    " pull <-p PKG | -D> [-a] REMOTE [LOCAL]\n"
+    " ls   <-p PKG | -D> PATH\n"
+    "\n"
     "guardian (the device's Guardian USB interface, listed as SERIAL-guardian):\n"
     " guardian-version SENTINEL_ID | guardian-running SENTINEL_ID | guardian-compatver\n"
     "\n"
@@ -321,6 +763,6 @@ const char* const kMldbHelp =
     " get-daemon-compat | get-client-compat | getcompat | compatver\n"
     " raw-service SERVICE [--shell-protocol]   open any device service and dump the reply\n"
     "\n"
-    "not ported yet: install, launch, terminate, log, capture, attach, bugreport,\n"
-    " wifi, provision install/set-key, tls-cert-add, crashdump, push/pull/ls/rm/cp/mv/mkdir,\n"
+    "not ported yet: launch -d/-p, capture -w, attach, bugreport, wifi,\n"
+    " provision install/set-key, tls-cert-add, crashdump, rm/cp/mv/mkdir,\n"
     " guardian-install/uninstall/start/stop\n";
