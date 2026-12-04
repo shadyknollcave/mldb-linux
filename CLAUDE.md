@@ -22,7 +22,7 @@ There is no test suite. Changes are verified on a real headset or against a fake
 - **Compat negotiation** (`transport.h/.cpp`). The host advertises `readlink` and `daemon_compat_verstion_2061`; the misspelling is Magic Leap's and must be kept. The device reports its own `daemon_compat_verstion_N`; if it doesn't, assume 1000. Each Magic Leap command checks a minimum compat level copied from the Windows client.
 - **Magic Leap commands live in `adb/mldb_commands.cpp`.** `commandline.cpp` calls `mldb_dispatch()` before stock dispatch. Most commands open the service `"<name>v2:"` followed by the `escape_arg`-joined arguments, and read the reply with shell-protocol framing via `read_and_dump`. Some exceptions:
   - `log`, `terminate` and old-compat `launch` join their args raw, without escaping.
-  - `tls-cert-add` and `provision install` send a file as shell-protocol stdin, then `kIdCloseStdin`.
+  - `tls-cert-add`, `provision install` and `wifi configure-ent` send files as shell-protocol stdin, then `kIdCloseStdin` (`run_service_with_stdin`). For `wifi configure-ent`, each `--cert`/`--ca_cert`/`--privkey` file is replaced by `-` in the arguments and sent as its own `size=0x%08x` packet followed by a packet with the file contents.
   - `capture` appends `-s`. With `-w`, a thread sends one key press as stdin, then close-stdin, to stop recording. Its reply is: discard everything up to a line of 33 `#`, then status text lines, then `\x01<size>\x01`, then exactly `<size>` bytes of JPEG or MP4.
   - `crashdump` uses `bugreportzv2:-l` / `-g ID`.
   - Unported commands are listed in `kUnported` and print a message instead of guessing.

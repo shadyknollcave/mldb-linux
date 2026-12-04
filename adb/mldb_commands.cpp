@@ -18,6 +18,7 @@
 
 #include <android-base/file.h>
 #include <android-base/parseint.h>
+#include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 
 #include "adb_client.h"
@@ -742,7 +743,8 @@ int file_command(int argc, const char** argv) {
 
 // Opens a shell-protocol service, sends data as its stdin followed by close-stdin, and dumps the
 // reply. Used by tls-cert-add and provision install, which take a file's contents this way.
-int run_service_with_stdin(const std::string& service, const std::string& data) {
+// Each piece starts a new stdin packet (split further only if larger than a packet).
+int run_service_with_stdin(const std::string& service, const std::vector<std::string>& pieces) {
     std::string error;
     int fd = adb_connect(service, &error);
     if (fd < 0) {
@@ -751,13 +753,15 @@ int run_service_with_stdin(const std::string& service, const std::string& data) 
     }
     {
         ShellProtocol protocol(fd);
-        size_t sent = 0;
         bool ok = true;
-        while (ok && sent < data.size()) {
-            const size_t n = std::min(protocol.data_capacity(), data.size() - sent);
-            memcpy(protocol.data(), data.data() + sent, n);
-            ok = protocol.Write(ShellProtocol::kIdStdin, n);
-            sent += n;
+        for (const std::string& data : pieces) {
+            size_t sent = 0;
+            while (ok && sent < data.size()) {
+                const size_t n = std::min(protocol.data_capacity(), data.size() - sent);
+                memcpy(protocol.data(), data.data() + sent, n);
+                ok = protocol.Write(ShellProtocol::kIdStdin, n);
+                sent += n;
+            }
         }
         if (!ok || !protocol.Write(ShellProtocol::kIdCloseStdin, 0)) {
             fprintf(stderr, "error: failed to send data to the device\n");
@@ -788,7 +792,7 @@ int tls_cert_add_command(int argc, const char** argv) {
     }
     std::string cert;
     if (!read_input_file(argv[1], &cert)) return 1;
-    return run_service_with_stdin("tls_cert_addv2:", cert);
+    return run_service_with_stdin("tls_cert_addv2:", {cert});
 }
 
 // mldb provision install FILE | set-key KEY | show current|pending. Provisioning is handled by
@@ -830,7 +834,7 @@ int provision_command(int argc, const char** argv) {
         return 1;
     }
     if (!select_guardian_transport()) return 1;
-    return run_service_with_stdin("provision_installv2:", profile);
+    return run_service_with_stdin("provision_installv2:", {profile});
 }
 
 // mldb crashdump list [-j]               -> "bugreportzv2:-l[ -j]"
@@ -886,9 +890,61 @@ int crashdump_command(int argc, const char** argv) {
     return rc;
 }
 
+// mldb wifi OPERATION [ARGS]: "wifiv2:" + escaped args; the device implements the operations
+// (on, off, scan, status, configure, configure-ent, forget, renew, list, join; see wifi --help).
+// For configure-ent, the files after --cert, --ca_cert and --privkey are replaced by "-" and sent
+// as stdin, each preceded by "size=0x%08x"; a .p12/.pfx --cert adds --cert_is_pkcs12.
+int wifi_command(int argc, const char** argv) {
+    if (!require_compat(2014)) return 1;
+    std::vector<std::string> args(argv + 1, argv + argc);
+    std::vector<std::string> files;
+    if (!args.empty() && args[0] == "configure-ent") {
+        bool expect_file = false, is_cert = false, pkcs12 = false;
+        for (std::string& a : args) {
+            if (expect_file) {
+                if (is_cert && (android::base::EndsWithIgnoreCase(a, ".pfx") ||
+                                android::base::EndsWithIgnoreCase(a, ".p12"))) {
+                    pkcs12 = true;
+                }
+                files.push_back(a);
+                a = "-";
+                expect_file = is_cert = false;
+            } else if (a == "--cert") {
+                expect_file = is_cert = true;
+            } else if (a == "--ca_cert" || a == "--privkey") {
+                expect_file = true;
+            }
+        }
+        if (expect_file) {
+            fprintf(stderr, "error: file not specified\n");
+            return 1;
+        }
+        if (pkcs12) args.push_back("--cert_is_pkcs12");
+    }
+    const std::string service = "wifiv2:" + join_escaped(args);
+    if (files.empty()) return run_service(service, true);
+
+    std::vector<std::string> payload;
+    for (const std::string& f : files) {
+        std::string content;
+        if (!android::base::ReadFileToString(f, &content, true)) {
+            fprintf(stderr, "error: Failed to open %s: %s\n", f.c_str(), strerror(errno));
+            return 1;
+        }
+        if (content.empty()) {
+            fprintf(stderr, "error: Empty file %s\n", f.c_str());
+            return 1;
+        }
+        payload.push_back(
+                android::base::StringPrintf("size=0x%08x", static_cast<unsigned>(content.size())));
+        payload.push_back(std::move(content));
+    }
+    return run_service_with_stdin(service, payload);
+}
+
 // Recognized by the Windows client but not yet reverse engineered for this port.
 const char* const kUnported[] = {
-    "attach", "bugreport", "wifi",
+    "attach", "bugreport",
     "rm", "cp", "mv", "mkdir", "setprop", "guardian-install", "guardian-uninstall", "guardian-start", "guardian-stop",
 };
 
@@ -923,6 +979,8 @@ bool mldb_dispatch(int argc, const char** argv, int* exit_code) {
         *exit_code = provision_command(argc, argv);
     } else if (cmd == "tls-cert-add") {
         *exit_code = tls_cert_add_command(argc, argv);
+    } else if (cmd == "wifi") {
+        *exit_code = wifi_command(argc, argv);
     } else if (cmd == "crashdump") {
         *exit_code = crashdump_command(argc, argv);
     } else if (cmd == "shutdown") {
@@ -990,6 +1048,7 @@ const char* const kMldbHelp =
     " top [...] | ifconfig [-a] [IFACE] | ping [-c N] HOST | ping-response on|off\n"
     " access-status | lock | unlock PIN | changepin OLD NEW\n"
     " controller ... | mlma ... | perf ... | notify ... | fsnotify ... | eula ...\n"
+    " wifi on|off|status|list|scan|configure|configure-ent|forget|renew|join ...  (wifi --help)\n"
     " audiocapture ... | audioplayer ... | rtsp-token ... | reset-headpose\n"
     " tls-cert-list | tls-cert-add FILE | tls-cert-remove FINGERPRINT\n"
     " provision show current|pending | provision install FILE | provision set-key KEY\n"
@@ -1014,5 +1073,5 @@ const char* const kMldbHelp =
     " get-daemon-compat | get-client-compat | getcompat | compatver\n"
     " raw-service SERVICE [--shell-protocol]   open any device service and dump the reply\n"
     "\n"
-    "not ported yet: launch -d/-p, attach, bugreport, wifi, rm/cp/mv/mkdir,\n"
+    "not ported yet: launch -d/-p, attach, bugreport, rm/cp/mv/mkdir,\n"
     " guardian-install/uninstall/start/stop\n";

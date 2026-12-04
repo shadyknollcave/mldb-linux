@@ -97,6 +97,7 @@ controller  mlma  perf  notify  fsnotify  eula  audiocapture  audioplayer
 rtsp-token  reset-headpose  tls-cert-list  tls-cert-add FILE  tls-cert-remove
 provision show current|pending  provision install FILE  provision set-key KEY
 crashdump list [-j]  crashdump get [all|EXE|PID] [OUTFILE]
+wifi on|off|status|list|scan|configure|configure-ent|forget|renew|join ...   # see: mldb wifi --help
 getcompat  compatver  get-daemon-compat  get-client-compat
 guardian-version ID  guardian-running ID  guardian-compatver
 install [-u] FILE.mpk
@@ -111,7 +112,7 @@ raw-service SERVICE [--shell-protocol]   # send any service string as-is
 ```
 
 **Not ported yet:** `launch -d/-p` (gdbserver), `attach`,
-`bugreport`, `wifi`, `guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
+`bugreport`, `guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
 out yet. Until they are, the client prints a message instead of guessing.
 
 ## Source layout
