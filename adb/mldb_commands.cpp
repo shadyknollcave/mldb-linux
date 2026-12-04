@@ -7,6 +7,7 @@
 #include <string>
 
 #include <android-base/parseint.h>
+#include <android-base/strings.h>
 
 #include "adb_client.h"
 #include "adb_io.h"
@@ -164,6 +165,53 @@ int getprop_command(int argc, const char** argv) {
     return run_service(std::string("getprop:") + (argc == 2 ? argv[1] : ""), false);
 }
 
+// Points the client at the Guardian transport of the selected (or only) device. The Guardian
+// interface is registered under "<serial>-guardian"; see usb.h.
+bool select_guardian_transport() {
+    const char* serial = nullptr;
+    adb_get_transport(nullptr, &serial, nullptr);
+    static std::string target;
+    if (serial) {
+        target = serial;
+        if (!android::base::EndsWith(target, kGuardianSerialSuffix)) target += kGuardianSerialSuffix;
+    } else {
+        std::string devices, error;
+        if (!adb_query("host:devices", &devices, &error)) {
+            fprintf(stderr, "error: %s\n", error.c_str());
+            return false;
+        }
+        int found = 0;
+        for (const std::string& line : android::base::Split(devices, "\n")) {
+            const std::string s = line.substr(0, line.find('\t'));
+            if (android::base::EndsWith(s, kGuardianSerialSuffix)) {
+                target = s;
+                ++found;
+            }
+        }
+        if (found != 1) {
+            fprintf(stderr, found ? "error: more than one Guardian device; use -s SERIAL\n"
+                                  : "error: no Guardian device found\n");
+            return false;
+        }
+    }
+    adb_set_transport(kTransportAny, target.c_str(), 0);
+    return true;
+}
+
+// guardian-<sub> ID  ->  "<sub>:ID" on the Guardian transport, shell-protocol reply.
+int guardian_command(int argc, const char** argv) {
+    if (argc < 2) {
+        fprintf(stderr, "error: Sentinel ID not specified\n");
+        return 1;
+    }
+    if (argc > 2) {
+        fprintf(stderr, "error: Unrecognized argument '%s'\n", argv[2]);
+        return 1;
+    }
+    if (!select_guardian_transport()) return 1;
+    return run_service(std::string(argv[0] + strlen("guardian-")) + ":" + argv[1], true);
+}
+
 int raw_service_command(int argc, const char** argv) {
     if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--shell-protocol") != 0)) {
         fprintf(stderr, "usage: mldb raw-service <service> [--shell-protocol]\n");
@@ -176,7 +224,7 @@ int raw_service_command(int argc, const char** argv) {
 const char* const kUnported[] = {
     "install", "launch", "terminate", "log", "capture", "attach", "bugreport", "wifi",
     "provision", "tls-cert-add", "crashdump", "push", "pull", "ls", "rm", "cp", "mv", "mkdir",
-    "setprop",
+    "setprop", "guardian-install", "guardian-uninstall", "guardian-start", "guardian-stop",
 };
 
 }  // namespace
@@ -211,6 +259,10 @@ bool mldb_dispatch(int argc, const char** argv, int* exit_code) {
         *exit_code = run_service(std::string("provision_show_") + argv[2] + "v2:", true);
     } else if (cmd == "shutdown") {
         *exit_code = run_service("reboot:shutdown", false);
+    } else if (cmd == "guardian-version" || cmd == "guardian-running") {
+        *exit_code = guardian_command(argc, argv);
+    } else if (cmd == "guardian-compatver") {
+        *exit_code = select_guardian_transport() ? run_service("compatver:", true) : 1;
     } else if (cmd == "compatver") {
         *exit_code = run_service("compatver:", true);
     } else if (cmd == "get-daemon-compat") {
@@ -262,9 +314,13 @@ const char* const kMldbHelp =
     " tls-cert-list | tls-cert-remove FINGERPRINT\n"
     " provision show current|pending\n"
     "\n"
+    "guardian (the device's Guardian USB interface, listed as SERIAL-guardian):\n"
+    " guardian-version SENTINEL_ID | guardian-running SENTINEL_ID | guardian-compatver\n"
+    "\n"
     "diagnostics:\n"
     " get-daemon-compat | get-client-compat | getcompat | compatver\n"
     " raw-service SERVICE [--shell-protocol]   open any device service and dump the reply\n"
     "\n"
     "not ported yet: install, launch, terminate, log, capture, attach, bugreport,\n"
-    " wifi, provision install/set-key, tls-cert-add, crashdump, push/pull/ls/rm/cp/mv/mkdir\n";
+    " wifi, provision install/set-key, tls-cert-add, crashdump, push/pull/ls/rm/cp/mv/mkdir,\n"
+    " guardian-install/uninstall/start/stop\n";

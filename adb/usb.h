@@ -60,4 +60,10 @@ ADB_USB_INTERFACE(::usb_handle*);
 // USB device detection.
 int is_adb_interface(int usb_class, int usb_subclass, int usb_protocol);
 
+// Magic Leap devices also expose a "Guardian" interface (subclass 0x45) served by guardiand.
+// Its transport is registered under the device serial plus this suffix.
+#define ML_GUARDIAN_SUBCLASS 0x45
+constexpr const char* kGuardianSerialSuffix = "-guardian";
+inline bool is_guardian_interface(int usb_subclass) { return usb_subclass == ML_GUARDIAN_SUBCLASS; }
+
 bool should_use_libusb();

@@ -650,10 +650,17 @@ static int qual_match(const char* to_test, const char* prefix, const char* qual,
     return !*to_test;
 }
 
+static bool is_guardian_transport(const atransport* t) {
+    const std::string& serial = t->serial ? std::string(t->serial) : std::string();
+    const size_t n = strlen(kGuardianSerialSuffix);
+    return serial.size() > n && serial.compare(serial.size() - n, n, kGuardianSerialSuffix) == 0;
+}
+
 atransport* acquire_one_transport(TransportType type, const char* serial, TransportId transport_id,
                                   bool* is_ambiguous, std::string* error_out,
                                   bool accept_any_state) {
     atransport* result = nullptr;
+    bool saw_guardian_only = false;
 
     if (transport_id != 0) {
         *error_out =
@@ -693,6 +700,11 @@ atransport* acquire_one_transport(TransportType type, const char* serial, Transp
                 result = t;
             }
         } else {
+            // Guardian transports only take services when selected by serial or transport id.
+            if (is_guardian_transport(t)) {
+                saw_guardian_only = true;
+                continue;
+            }
             if (type == kTransportUsb && t->type == kTransportUsb) {
                 if (result) {
                     *error_out = "more than one device";
@@ -721,6 +733,13 @@ atransport* acquire_one_transport(TransportType type, const char* serial, Transp
         }
     }
     lock.unlock();
+
+    if (!result && saw_guardian_only && !serial && !transport_id &&
+        error_out->find("more than one") == std::string::npos) {
+        *error_out =
+            "only the device's Guardian interface is available; enable Creator Mode and "
+            "MLDB access on the device (guardian-* commands still work)";
+    }
 
     // Don't return unauthorized devices; the caller can't do anything with them.
     if (result && result->GetConnectionState() == kCsUnauthorized && !accept_any_state) {

@@ -62,6 +62,7 @@ struct usb_handle : public ::usb_handle {
     }
 
     std::string path;
+    int interface = -1;  // a Magic Leap device exposes mldb and Guardian on separate interfaces
     int fd = -1;
     unsigned char ep_in;
     unsigned char ep_out;
@@ -92,14 +93,15 @@ static auto& g_usb_handles = *new std::list<usb_handle*>();
 
 static int is_known_device(const char* dev_name) {
     std::lock_guard<std::mutex> lock(g_usb_handles_mutex);
+    int known = 0;
     for (usb_handle* usb : g_usb_handles) {
         if (usb->path == dev_name) {
-            // set mark flag to indicate this device is still alive
+            // set mark flag to indicate this device (all of its interfaces) is still alive
             usb->mark = true;
-            return 1;
+            known = 1;
         }
     }
-    return 0;
+    return known;
 }
 
 static void kick_disconnected_devices() {
@@ -124,7 +126,7 @@ static inline bool contains_non_digit(const char* name) {
 static void find_usb_device(const std::string& base,
                             void (*register_device_callback)(const char*, const char*,
                                                              unsigned char, unsigned char, int, int,
-                                                             unsigned, size_t)) {
+                                                             unsigned, size_t, bool)) {
     std::unique_ptr<DIR, int(*)(DIR*)> bus_dir(opendir(base.c_str()), closedir);
     if (!bus_dir) return;
 
@@ -287,8 +289,10 @@ static void find_usb_device(const std::string& base,
 
                         register_device_callback(dev_name.c_str(), devpath, local_ep_in,
                                                  local_ep_out, interface->bInterfaceNumber,
-                                                 device->iSerialNumber, zero_mask, max_packet_size);
-                        break;
+                                                 device->iSerialNumber, zero_mask, max_packet_size,
+                                                 is_guardian_interface(interface->bInterfaceSubClass));
+                        // Keep scanning: the Guardian interface may follow the mldb one.
+                        continue;
                     }
                 } else {
                     bufptr += length;
@@ -507,7 +511,7 @@ size_t usb_get_max_packet_size(usb_handle* h) {
 
 static void register_device(const char* dev_name, const char* dev_path, unsigned char ep_in,
                             unsigned char ep_out, int interface, int serial_index,
-                            unsigned zero_mask, size_t max_packet_size) {
+                            unsigned zero_mask, size_t max_packet_size, bool guardian) {
     // Since Linux will not reassign the device ID (and dev_name) as long as the
     // device is open, we can add to the list here once we open it and remove
     // from the list when we're finally closed and everything will work out
@@ -518,7 +522,7 @@ static void register_device(const char* dev_name, const char* dev_path, unsigned
     {
         std::lock_guard<std::mutex> lock(g_usb_handles_mutex);
         for (usb_handle* usb: g_usb_handles) {
-            if (usb->path == dev_name) {
+            if (usb->path == dev_name && usb->interface == interface) {
                 return;
             }
         }
@@ -527,6 +531,7 @@ static void register_device(const char* dev_name, const char* dev_path, unsigned
     D("[ usb located new device %s (%d/%d/%d) ]", dev_name, ep_in, ep_out, interface);
     std::unique_ptr<usb_handle> usb(new usb_handle);
     usb->path = dev_name;
+    usb->interface = interface;
     usb->ep_in = ep_in;
     usb->ep_out = ep_out;
     usb->zero_mask = zero_mask;
@@ -568,6 +573,7 @@ static void register_device(const char* dev_name, const char* dev_path, unsigned
         serial = "";
     }
     serial = android::base::Trim(serial);
+    if (guardian) serial += kGuardianSerialSuffix;
 
     // Add to the end of the active handles.
     usb_handle* done_usb = usb.release();

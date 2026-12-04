@@ -8,8 +8,10 @@ Android's `adb` 1.0.39 (Android 8.0/8.1). This repository starts from AOSP
 Magic Leap One. Those changes were worked out by examining the Windows client
 (`mldb` 0.98.30) and reimplementing its behavior.
 
-> **Status:** experimental. It builds, and it was tested against a simulated
-> device, but it has **not yet been verified on real hardware**. Reports welcome.
+> **Status:** experimental. Verified over USB on a Magic Leap One Creator
+> Edition (Lumin OS build A4C.210706.01, daemon compat 2061): `devices`,
+> `battery`, `getprop`, `ps`, `packages`, `get-name`, `df`, `date`,
+> `access-status`, `ifconfig` and the Guardian commands work. Reports welcome.
 
 ## What's different from stock adb
 
@@ -20,6 +22,12 @@ Magic Leap One. Those changes were worked out by examining the Windows client
 | Key file | `~/.android/adbkey` | **`~/.magicleap/mldbkey`** |
 | Env vars | `ADB_SERVER_PORT`, `ADB_TRACE`, ... | `MLDB_SERVER_PORT`, `MLDB_SERVER_HOST`, `MLDB_TRACE` |
 | Host features | — | adds `readlink`, `daemon_compat_verstion_2061` (spelling as in the original) |
+
+The headset also exposes a second USB interface (subclass `0x45`, "Guardian",
+served by `guardiand`). It speaks the same adb protocol but only accepts the
+Guardian services. mldb lists it as `SERIAL-guardian` and doesn't pick it for
+ordinary commands; the `guardian-*` commands use it. If a headset shows up only
+as `SERIAL-guardian`, MLDB access is turned off on the device.
 
 Device-side Magic Leap commands are sent as the service string `"<name>v2:"`
 followed by the escaped arguments, and the device answers with shell-protocol
@@ -72,12 +80,13 @@ controller  mlma  perf  notify  fsnotify  eula  audiocapture  audioplayer
 rtsp-token  reset-headpose  tls-cert-list  tls-cert-remove
 provision show current|pending
 getcompat  compatver  get-daemon-compat  get-client-compat
+guardian-version ID  guardian-running ID  guardian-compatver
 raw-service SERVICE [--shell-protocol]   # send any service string as-is
 ```
 
 **Not ported yet:** `install`, `launch`, `terminate`, `log`, `capture`,
 `attach`, `bugreport`, `wifi`, `provision install/set-key`, `tls-cert-add`,
-`crashdump`, and the Magic Leap `push`/`pull`/`ls`/`rm`/`cp`/`mv`/`mkdir`
+`crashdump`, `guardian-install/uninstall/start/stop`, and the Magic Leap `push`/`pull`/`ls`/`rm`/`cp`/`mv`/`mkdir`
 variants. These commands use argument or data formats that haven't been worked
 out yet. Until they are, the client prints a message instead of guessing.
 
