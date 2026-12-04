@@ -46,7 +46,9 @@ The client confirms the area with a `QUER` request, after which the standard
 adb `STAT`/`LIST`/`SEND`/`RECV` messages are used. `-D` is the documents area
 (`35f405ce-…`, holding `C1/photos`, `C1/videos`, …). `install` uploads to the
 package area (`af8816ed-…`, which refuses `STAT`) and then runs
-`installv2:-c [-u ]/data/downloads/<name>`. `capture` adds `-s` so the device
+`installv2:-c [-u ]/data/downloads/<name>`. `capture video -w` records until
+stdin input arrives: the client sends the pressed key as shell-protocol stdin,
+then close-stdin. `capture` adds `-s` so the device
 streams the file back: after a line of 33 `#` characters come status lines,
 then `\x01<size>\x01` and exactly `<size>` bytes of JPEG/MP4.
 
@@ -108,7 +110,7 @@ ls <-p PKG | -D> PATH
 raw-service SERVICE [--shell-protocol]   # send any service string as-is
 ```
 
-**Not ported yet:** `launch -d/-p` (gdbserver), `capture -w`, `attach`,
+**Not ported yet:** `launch -d/-p` (gdbserver), `attach`,
 `bugreport`, `wifi`, `guardian-install/uninstall/start/stop`, `rm`/`cp`/`mv`/`mkdir`. These commands use argument or data formats that haven't been worked
 out yet. Until they are, the client prints a message instead of guessing.
 

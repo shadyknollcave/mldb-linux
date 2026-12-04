@@ -4,8 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
+
+#include <atomic>
+#include <thread>
 
 #include <algorithm>
 #include <string>
@@ -483,8 +488,42 @@ class CaptureCallback : public StandardStreamsCallbackInterface {
 
 constexpr const char CaptureCallback::kMarker[];
 
+// capture -w: the device records until it receives stdin. Waits for one key press (without
+// needing Enter when stdin is a terminal), then sends it and closes the device's stdin, as the
+// Windows client's stdin forwarding does. Gives up once the capture has finished.
+void forward_stop_key(int fd, std::atomic<bool>* done) {
+    const bool tty = unix_isatty(STDIN_FILENO);
+    struct termios saved;
+    if (tty && tcgetattr(STDIN_FILENO, &saved) == 0) {
+        struct termios raw = saved;
+        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+    char key = '\n';
+    bool got_key = false;
+    while (!*done) {
+        adb_pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+        if (adb_poll(&pfd, 1, 100) > 0) {
+            got_key = true;  // a key, or EOF / error on stdin: stop either way
+            if (unix_read(STDIN_FILENO, &key, 1) != 1) key = '\n';
+            break;
+        }
+    }
+    if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    if (!got_key) return;
+
+    ShellProtocol protocol(fd);
+    protocol.data()[0] = key;
+    if (!protocol.Write(ShellProtocol::kIdStdin, 1) ||
+        !protocol.Write(ShellProtocol::kIdCloseStdin, 0)) {
+        fprintf(stderr, "error: failed to send the stop request to the device\n");
+    }
+}
+
 // mldb capture image [-r] [-q 1080p|720p] [-b alpha|additive|hybrid] DEST.jpg
-// mldb capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC) DEST.mp4
+// mldb capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC | -w) DEST.mp4
 int capture_command(int argc, const char** argv) {
     if (!require_compat(2036)) return 1;
     if (argc < 2) {
@@ -497,6 +536,7 @@ int capture_command(int argc, const char** argv) {
     }
     std::vector<std::string> args = {argv[1]};
     std::string dest;
+    bool wait_for_key = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a.empty()) {
@@ -519,8 +559,8 @@ int capture_command(int argc, const char** argv) {
             args.push_back(a);
             args.push_back(argv[++i]);
         } else if (a == "-w") {
-            fprintf(stderr, "error: capture -w is not ported to Linux yet; use -t SECONDS or -f FRAMES\n");
-            return 1;
+            args.push_back(a);
+            wait_for_key = true;
         } else {
             fprintf(stderr, "error: Unrecognized option '%s'\n", argv[i]);
             return 1;
@@ -546,7 +586,15 @@ int capture_command(int argc, const char** argv) {
         return 1;
     }
     CaptureCallback callback(out);
+    std::atomic<bool> done(false);
+    std::thread key_thread;
+    if (wait_for_key) {
+        fprintf(stderr, "Press any key to stop recording.\n");
+        key_thread = std::thread(forward_stop_key, fd, &done);
+    }
     int rc = read_and_dump(fd, true, &callback);
+    done = true;
+    if (key_thread.joinable()) key_thread.join();
     adb_close(fd);
     if (fclose(out) != 0) {
         fprintf(stderr, "error: Failed to close output file '%s'\n", dest.c_str());
@@ -954,7 +1002,7 @@ const char* const kMldbHelp =
     " log [-c] [-d] [-v FORMAT] [-t N] [-T N] [TAG[:PRIORITY]...]\n"
     "                          (env MLDB_LOG_FORMAT, MLDB_LOG_TAGS)\n"
     " capture image [-r] [-q 1080p|720p] [-b alpha|additive|hybrid] DEST.jpg\n"
-    " capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC) DEST.mp4\n"
+    " capture video [-r] [-d] [-q ...] [-b ...] [-a virtual|mixed] (-f CNT | -t SEC | -w) DEST.mp4\n"
     " push <-p PKG | -D> LOCAL... REMOTE      (-D: documents directory; -p: debuggable apps)\n"
     " pull <-p PKG | -D> [-a] REMOTE [LOCAL]\n"
     " ls   <-p PKG | -D> PATH\n"
@@ -966,5 +1014,5 @@ const char* const kMldbHelp =
     " get-daemon-compat | get-client-compat | getcompat | compatver\n"
     " raw-service SERVICE [--shell-protocol]   open any device service and dump the reply\n"
     "\n"
-    "not ported yet: launch -d/-p, capture -w, attach, bugreport, wifi, rm/cp/mv/mkdir,\n"
+    "not ported yet: launch -d/-p, attach, bugreport, wifi, rm/cp/mv/mkdir,\n"
     " guardian-install/uninstall/start/stop\n";
