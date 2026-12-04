@@ -1,0 +1,2 @@
+# Magic Leap One (vendor 2c55): let the logged-in user and plugdev members open the MLDB interface.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2c55", MODE="0660", GROUP="plugdev", TAG+="uaccess"

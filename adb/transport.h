@@ -53,6 +53,13 @@ extern const char* const kFeatureStat2;
 extern const char* const kFeatureLibusb;
 // The server supports `push --sync`.
 extern const char* const kFeaturePushSync;
+// Magic Leap: both sides advertise "daemon_compat_verstion_<N>" (sic) in their banner.
+extern const char* const kFeatureMlReadlink;
+extern const char* const kFeatureMlCompatPrefix;
+// Compat level advertised by the Windows mldb 0.98.30 client (Lumin SDK 0.26).
+constexpr unsigned kMldbClientCompat = 2061;
+// Assumed when a device advertises no compat feature.
+constexpr unsigned kMldbDefaultDaemonCompat = 1000;
 
 TransportId NextTransportId();
 

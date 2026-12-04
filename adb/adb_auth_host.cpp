@@ -244,7 +244,7 @@ static bool read_keys(const std::string& path, bool allow_dir = true) {
 }
 
 static std::string get_user_key_path() {
-    return adb_get_android_dir_path() + OS_PATH_SEPARATOR + "adbkey";
+    return adb_get_android_dir_path() + OS_PATH_SEPARATOR + "mldbkey";
 }
 
 static bool get_user_key() {

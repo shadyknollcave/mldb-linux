@@ -57,6 +57,7 @@
 #include "adb_utils.h"
 #include "bugreport.h"
 #include "commandline.h"
+#include "mldb_commands.h"
 #include "file_sync_service.h"
 #include "services.h"
 #include "shell_service.h"
@@ -82,7 +83,8 @@ static std::string product_file(const char* file) {
 }
 
 static void help() {
-    fprintf(stdout, "%s\n", adb_version().c_str());
+    fprintf(stdout, "%s\n%s", adb_version().c_str(), kMldbHelp);
+    return;
     // clang-format off
     fprintf(stdout,
         "global options:\n"
@@ -1432,21 +1434,21 @@ int adb_commandline(int argc, const char** argv) {
     }
 
     // If -L, -H, or -P are specified, ignore environment variables.
-    // Otherwise, prefer ADB_SERVER_SOCKET over ANDROID_ADB_SERVER_ADDRESS/PORT.
+    // Otherwise, prefer ADB_SERVER_SOCKET over MLDB_SERVER_HOST/PORT.
     if (!server_host_str && !server_port_str && !server_socket_str) {
         server_socket_str = getenv("ADB_SERVER_SOCKET");
     }
 
     if (!server_socket_str) {
         // tcp:1234 and tcp:localhost:1234 are different with -a, so don't default to localhost
-        server_host_str = server_host_str ? server_host_str : getenv("ANDROID_ADB_SERVER_ADDRESS");
+        server_host_str = server_host_str ? server_host_str : getenv("MLDB_SERVER_HOST");
 
         int server_port = DEFAULT_ADB_PORT;
-        server_port_str = server_port_str ? server_port_str : getenv("ANDROID_ADB_SERVER_PORT");
+        server_port_str = server_port_str ? server_port_str : getenv("MLDB_SERVER_PORT");
         if (server_port_str && strlen(server_port_str) > 0) {
             if (!android::base::ParseInt(server_port_str, &server_port, 1, 65535)) {
                 fprintf(stderr,
-                        "adb: Env var ANDROID_ADB_SERVER_PORT must be a positive"
+                        "mldb: Env var MLDB_SERVER_PORT must be a positive"
                         " number less than 65535. Got \"%s\"\n",
                         server_port_str);
                 exit(1);
@@ -1513,6 +1515,11 @@ int adb_commandline(int argc, const char** argv) {
         /* Fall through */
         argc--;
         argv++;
+    }
+
+    int mldb_exit_code;
+    if (mldb_dispatch(argc, argv, &mldb_exit_code)) {
+        return mldb_exit_code;
     }
 
     /* adb_connect() commands */

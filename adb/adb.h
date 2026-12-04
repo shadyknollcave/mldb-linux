@@ -185,13 +185,13 @@ void put_apacket(apacket *p);
  */
 #  define DEFAULT_ADB_PORT 5038
 #else
-#  define DEFAULT_ADB_PORT 5037
+#  define DEFAULT_ADB_PORT 5038  // mldb server port, distinct from adb's 5037
 #endif
 
 #define DEFAULT_ADB_LOCAL_TRANSPORT_PORT 5555
 
 #define ADB_CLASS              0xff
-#define ADB_SUBCLASS           0x42
+#define ADB_SUBCLASS           0x44  // Magic Leap MLDB interface (stock adb: 0x42)
 #define ADB_PROTOCOL           0x1
 
 
