@@ -1,11 +1,13 @@
 #include "mldb_commands.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -382,27 +384,76 @@ int launch_command(int argc, const char** argv) {
     return run_service((v2 ? "launchv2:" : "launch:") + joined, v2);
 }
 
-// Receives a capture: both streams are discarded until a line of 33 '#', after which stdout is
-// the captured file and stderr is shown to the user.
+// Receives a capture. Both streams are discarded until a line of 33 '#'. After it, stdout carries
+// status text ("Recording video", "Uploading video (N bytes)...", device log noise), then
+// "\x01N\x01" and exactly N bytes of the captured file. stderr is shown.
 class CaptureCallback : public StandardStreamsCallbackInterface {
   public:
     explicit CaptureCallback(FILE* out) : out_(out) {}
 
     void OnStdout(const char* buffer, int length) override {
-        Feed(&stdout_matched_, buffer, length, [this](const char* b, int n) {
-            fwrite(b, 1, n, out_);
-            received_ += n;
-        });
+        Feed(&stdout_matched_, buffer, length,
+             [this](const char* b, int n) { OnStatusOrFile(b, n); });
     }
     void OnStderr(const char* buffer, int length) override {
         Feed(&stderr_matched_, buffer, length, [](const char* b, int n) {
             fwrite(b, 1, n, stderr);
         });
     }
-    int Done(int status) override { return status; }
+    int Done(int status) override {
+        if (!line_.empty()) PrintStatus(line_);
+        return status;
+    }
     size_t received() const { return received_; }
+    bool complete() const { return in_file_ && received_ == expected_; }
 
   private:
+    // The file is framed as "\x01<decimal size>\x01<size bytes>".
+    void OnStatusOrFile(const char* b, int n) {
+        while (n > 0) {
+            if (in_file_) {
+                const size_t take = std::min<size_t>(n, expected_ - received_);
+                fwrite(b, 1, take, out_);
+                received_ += take;
+                return;  // anything after the file is ignored
+            }
+            const char c = *b++;
+            --n;
+            if (in_size_) {
+                if (c == '\x01') {
+                    uint64_t size;
+                    if (android::base::ParseUint(size_, &size)) {
+                        expected_ = size;
+                        in_file_ = true;
+                    }
+                    in_size_ = false;
+                } else {
+                    size_ += c;
+                }
+            } else if (c == '\x01') {
+                if (!line_.empty()) PrintStatus(line_);
+                line_.clear();
+                size_.clear();
+                in_size_ = true;
+            } else if (c == '\n') {
+                PrintStatus(line_);
+                line_.clear();
+            } else {
+                line_ += c;
+            }
+        }
+    }
+
+    // Shows the device's status messages but not the log lines its capture service emits.
+    static void PrintStatus(const std::string& line) {
+        if (line.empty() || android::base::EndsWith(line, "():")) return;
+        for (const char* prefix : {"ALW:", "ERR:", "WRN:", "INF:", "DBG:", "VRB:"}) {
+            if (android::base::StartsWith(line, prefix)) return;
+        }
+        printf("%s\n", line.c_str());
+        fflush(stdout);
+    }
+
     static constexpr const char kMarker[] = "#################################\n";
     static constexpr size_t kMarkerLen = sizeof(kMarker) - 1;
 
@@ -421,7 +472,12 @@ class CaptureCallback : public StandardStreamsCallbackInterface {
     FILE* out_;
     size_t stdout_matched_ = 0;
     size_t stderr_matched_ = 0;
-    size_t received_ = 0;
+    std::string line_;
+    std::string size_;
+    bool in_size_ = false;
+    bool in_file_ = false;
+    uint64_t expected_ = 0;
+    uint64_t received_ = 0;
 };
 
 constexpr const char CaptureCallback::kMarker[];
@@ -496,20 +552,16 @@ int capture_command(int argc, const char** argv) {
         rc = 1;
     }
     if (rc != 0) {
-        // On failure the device sends its error message where the file would be.
-        std::string message;
-        if (callback.received() < 4096 && android::base::ReadFileToString(dest, &message)) {
-            fputs(message.c_str(), stderr);
-        }
+        // The device's error message has already been shown as status text.
         adb_unlink(dest.c_str());
         return rc;
     }
-    if (callback.received() == 0) {
+    if (!callback.complete()) {
         fprintf(stderr, "error: Failed to receive output file.\n");
         adb_unlink(dest.c_str());
         return 1;
     }
-    printf("%s: %zu bytes\n", dest.c_str(), callback.received());
+    printf("%s: %" PRIu64 " bytes\n", dest.c_str(), callback.received());
     return 0;
 }
 

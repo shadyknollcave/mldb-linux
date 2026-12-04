@@ -47,7 +47,8 @@ adb `STAT`/`LIST`/`SEND`/`RECV` messages are used. `-D` is the documents area
 (`35f405ce-…`, holding `C1/photos`, `C1/videos`, …). `install` uploads to the
 package area (`af8816ed-…`, which refuses `STAT`) and then runs
 `installv2:-c [-u ]/data/downloads/<name>`. `capture` adds `-s` so the device
-streams the file back after a line of 33 `#` characters.
+streams the file back: after a line of 33 `#` characters come status lines,
+then `\x01<size>\x01` and exactly `<size>` bytes of JPEG/MP4.
 
 ## Build
 
